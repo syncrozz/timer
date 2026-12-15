@@ -7,6 +7,7 @@ import {
   requestNotificationPermission,
   sendTimerNotification,
   scheduleServiceWorkerAlarm,
+  disarmServiceWorkerAlarm,
   cancelServiceWorkerAlarm,
 } from './utils/backgroundTimer';
 import {
@@ -171,7 +172,7 @@ export default function App() {
 
     backgroundTimer.stop();
     screenWakeManager.release();
-    cancelServiceWorkerAlarm();
+    disarmServiceWorkerAlarm();
 
     setTimeLeftSeconds(0);
     setAlarmStartedAt(nextSession.alarmTriggeredAt ?? now);
@@ -226,9 +227,6 @@ export default function App() {
       if (activeSettings.keepScreenAwake) {
         screenWakeManager.activate();
       }
-      if (activeSettings.backgroundNotifications) {
-        requestNotificationPermission().catch(() => {});
-      }
 
       const now = Date.now();
       const nextSession = existingPausedSession
@@ -259,6 +257,24 @@ export default function App() {
             '⏰ Masa telah tamat! Jam penggera sedang berbunyi.',
             nextSession.sessionId
           );
+
+          requestNotificationPermission()
+            .then((granted) => {
+              if (
+                granted &&
+                sessionRef.current.sessionId === nextSession.sessionId &&
+                sessionRef.current.status === 'running' &&
+                nextSession.targetEndTime !== null
+              ) {
+                scheduleServiceWorkerAlarm(
+                  nextSession.targetEndTime,
+                  'One Tap Timer',
+                  '⏰ Masa telah tamat! Jam penggera sedang berbunyi.',
+                  nextSession.sessionId
+                );
+              }
+            })
+            .catch(() => {});
         }
       }
 
@@ -310,14 +326,25 @@ export default function App() {
     }
   }, [triggerAlarm]);
 
-  // One-time startup recovery for a running timer restored from localStorage
+  // One-time startup recovery for a running or unfinished alarm session restored from localStorage
   useEffect(() => {
     const restored = sessionRef.current;
+    const activeSettings = settingsRef.current;
+
+    if (restored.status === 'finished') {
+      soundEngine.playAlarm(
+        activeSettings.ringtoneId,
+        activeSettings.customRingtoneDataUrl,
+        activeSettings.volume,
+        { vibrate: activeSettings.vibrate }
+      );
+      return;
+    }
+
     if (restored.status !== 'running' || restored.targetEndTime === null) {
       return;
     }
 
-    const activeSettings = settingsRef.current;
     const { isExpired } = calculateSessionRemaining(restored, Date.now());
     if (isExpired) {
       triggerAlarm(restored.sessionId);
@@ -377,10 +404,34 @@ export default function App() {
       reconcileTimer();
 
       const current = sessionRef.current;
+      const activeSettings = settingsRef.current;
       if (current.status === 'running') {
+        if (activeSettings.keepScreenAwake) {
+          screenWakeManager.reacquireIfVisible();
+        }
+        soundEngine.resumeAudioIfNeeded();
+      } else if (current.status === 'finished') {
+        if (!soundEngine.isPlayingAlarm()) {
+          soundEngine.playAlarm(
+            activeSettings.ringtoneId,
+            activeSettings.customRingtoneDataUrl,
+            activeSettings.volume,
+            { vibrate: activeSettings.vibrate }
+          );
+        } else {
+          soundEngine.resumeAudioIfNeeded();
+        }
+      }
+    };
+
+    const handleUserTouchRecovery = () => {
+      const current = sessionRef.current;
+      if (current.status === 'running') {
+        soundEngine.resumeAudioIfNeeded();
         if (settingsRef.current.keepScreenAwake) {
           screenWakeManager.reacquireIfVisible();
         }
+      } else if (current.status === 'finished') {
         soundEngine.resumeAudioIfNeeded();
       }
     };
@@ -419,6 +470,8 @@ export default function App() {
     window.addEventListener('pageshow', handleBecomeActive);
     window.addEventListener('pagehide', handleBecomeInactive);
     window.addEventListener('focus', handleBecomeActive);
+    window.addEventListener('pointerdown', handleUserTouchRecovery, { passive: true });
+    window.addEventListener('touchstart', handleUserTouchRecovery, { passive: true });
 
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
@@ -431,6 +484,8 @@ export default function App() {
       window.removeEventListener('pageshow', handleBecomeActive);
       window.removeEventListener('pagehide', handleBecomeInactive);
       window.removeEventListener('focus', handleBecomeActive);
+      window.removeEventListener('pointerdown', handleUserTouchRecovery);
+      window.removeEventListener('touchstart', handleUserTouchRecovery);
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', handleServiceWorkerMessage);
       }
@@ -462,6 +517,7 @@ export default function App() {
 
   const handleRestartTimer = () => {
     soundEngine.stop();
+    soundEngine.unlockAudio();
     backgroundTimer.stop();
     screenWakeManager.release();
     cancelServiceWorkerAlarm();

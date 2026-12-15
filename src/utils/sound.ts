@@ -67,10 +67,10 @@ export const BUILT_IN_RINGTONES: RingtoneOption[] = [
 ];
 
 /**
- * Generates a clean 16-bit 44.1kHz silent WAV PCM audio buffer (pure digital zero).
- * Keeps the browser/OS audio session, MediaSession, and `ontimeupdate` heartbeat active
- * when the browser allows background audio, without producing audible hiss or hum.
- * Note: Mobile OSes may still suspend browser processes after screen lock.
+ * Generates a 16-bit 44.1kHz ultra-low-amplitude (-84dB) WAV PCM audio buffer.
+ * Visually/acoustically silent to humans, while non-zero samples prevent mobile
+ * browsers (Android Chrome / iOS Safari) from optimizing away digital-zero silence
+ * and suspending the tab audio session when the screen dims.
  */
 function createSilentWavBlobUrl(): string {
   try {
@@ -79,7 +79,8 @@ function createSilentWavBlobUrl(): string {
     const numChannels = 1;
     const bitsPerSample = 16;
     const bytesPerSample = bitsPerSample / 8;
-    const dataSize = sampleRate * duration * numChannels * bytesPerSample;
+    const totalSamples = sampleRate * duration * numChannels;
+    const dataSize = totalSamples * bytesPerSample;
     const buffer = new ArrayBuffer(44 + dataSize);
     const view = new DataView(buffer);
 
@@ -103,6 +104,13 @@ function createSilentWavBlobUrl(): string {
     writeString(36, 'data');
     view.setUint32(40, dataSize, true);
 
+    // Sub-audible 15Hz sine wave at amplitude 24 (~ -63dB): below human hearing & tiny phone speaker cutoff,
+    // while strictly non-zero in the OS 16-bit mixer so mobile browsers keep the background audio session alive.
+    for (let i = 0; i < totalSamples; i++) {
+      const sample = Math.round(Math.sin((2 * Math.PI * 15 * i) / sampleRate) * 24);
+      view.setInt16(44 + i * 2, sample, true);
+    }
+
     const blob = new Blob([buffer], { type: 'audio/wav' });
     return URL.createObjectURL(blob);
   } catch (e) {
@@ -120,9 +128,20 @@ class SoundEngine {
   private keepAliveAudio: HTMLAudioElement | null = null;
   private alarmAudio: HTMLAudioElement | null = null;
   private preloadedUrl: string | null = null;
+  private alarmAudioBlessed = false;
+  private alarmAudioNeedsRetry = false;
   private audioContext: AudioContext | null = null;
+  private audioContextUnlocked = false;
   private keepAliveSource: AudioBufferSourceNode | null = null;
   private keepAliveGain: GainNode | null = null;
+  private decodedBuffers = new Map<string, AudioBuffer>();
+  private synthAlarmBuffer: AudioBuffer | null = null;
+  private scheduledAlarmSource: AudioBufferSourceNode | null = null;
+  private scheduledAlarmGain: GainNode | null = null;
+  private decodedAlarmSource: AudioBufferSourceNode | null = null;
+  private decodedAlarmGain: GainNode | null = null;
+  private fallbackLoopSource: AudioBufferSourceNode | null = null;
+  private fallbackLoopGain: GainNode | null = null;
   private fallbackOscInterval: number | null = null;
   private vibrationInterval: number | null = null;
   private onStopAction: (() => void) | null = null;
@@ -130,6 +149,10 @@ class SoundEngine {
   private targetEndTime: number | null = null;
   private isArmed = false;
   private isAlarmPlaying = false;
+  private lastAlarmVolume = 0.8;
+  private lastAlarmVibrate = true;
+  private lastAlarmUrl = '';
+  private lastMediaSessionLabel = '';
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -145,31 +168,133 @@ class SoundEngine {
     return this.isAlarmPlaying;
   }
 
-  /**
-   * Unlocks or resumes AudioContext during user gesture or lifecycle recovery
-   */
-  public unlockAudio() {
+  private ensureAudioContext(): AudioContext | null {
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx && !this.audioContext) {
+      if (AudioCtx && (!this.audioContext || this.audioContext.state === 'closed')) {
         this.audioContext = new AudioCtx();
       }
-      if (this.audioContext && this.audioContext.state === 'suspended') {
-        this.audioContext.resume().catch(() => {});
-      }
+      return this.audioContext;
     } catch (e) {
-      console.warn('AudioContext unlock note:', e);
+      console.warn('AudioContext init note:', e);
+      return null;
+    }
+  }
+
+  private isAudioContextRunning(): boolean {
+    return Boolean(this.audioContext && this.audioContext.state === 'running');
+  }
+
+  /**
+   * Unlocks AudioContext AND blesses the alarm HTMLAudioElement inside a user gesture
+   * so mobile browsers (iOS Safari / Android Chrome) allow async playback when the timer ends.
+   */
+  public unlockAudio() {
+    const ctx = this.ensureAudioContext();
+    if (ctx) {
+      if ((ctx.state as string) !== 'running') {
+        ctx.resume().catch(() => {});
+      }
+      if (!this.audioContextUnlocked) {
+        try {
+          const buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(ctx.destination);
+          src.start(0);
+          this.audioContextUnlocked = true;
+        } catch {}
+      }
+    }
+
+    // Bless alarmAudio HTMLAudioElement synchronously during user gesture
+    if (typeof Audio !== 'undefined' && !this.alarmAudioBlessed && !this.isAlarmPlaying) {
+      try {
+        if (!this.alarmAudio) {
+          this.alarmAudio = new Audio();
+        }
+        this.alarmAudio.setAttribute('playsinline', '');
+        this.alarmAudio.setAttribute('webkit-playsinline', '');
+        this.alarmAudio.preload = 'auto';
+        this.alarmAudio.loop = true;
+
+        const usedTempSilent = !this.alarmAudio.src && Boolean(this.silentWavUrl);
+        if (usedTempSilent) {
+          this.alarmAudio.src = this.silentWavUrl;
+        }
+
+        if (this.alarmAudio.src) {
+          this.alarmAudio.muted = true;
+          const p = this.alarmAudio.play();
+          if (p !== undefined) {
+            p.then(() => {
+              this.alarmAudioBlessed = true;
+              if (!this.isAlarmPlaying && this.alarmAudio) {
+                try {
+                  this.alarmAudio.pause();
+                  this.alarmAudio.currentTime = 0;
+                } catch {}
+                this.alarmAudio.muted = false;
+                if (usedTempSilent) {
+                  this.alarmAudio.removeAttribute('src');
+                  this.preloadedUrl = null;
+                }
+              }
+            }).catch(() => {
+              if (!this.isAlarmPlaying && this.alarmAudio) {
+                this.alarmAudio.muted = false;
+              }
+            });
+          }
+        }
+      } catch {}
     }
   }
 
   public resumeAudioIfNeeded() {
-    if (this.audioContext && this.audioContext.state === 'suspended') {
-      this.audioContext.resume().catch(() => {});
+    if (this.audioContext && this.audioContext.state !== 'closed' && (this.audioContext.state as string) !== 'running') {
+      this.audioContext
+        .resume()
+        .then(() => {
+          if (this.isAlarmPlaying && !this.fallbackLoopSource && this.fallbackOscInterval === null) {
+            this.startFallbackBeep(this.lastAlarmVolume);
+          }
+          if (this.isAlarmPlaying && this.alarmAudioNeedsRetry && !this.decodedAlarmSource) {
+            this.tryPlayDecodedBuffer(this.lastAlarmUrl, this.lastAlarmVolume);
+          }
+        })
+        .catch(() => {});
     }
+
     if (this.isArmed && this.keepAliveAudio && this.keepAliveAudio.paused) {
       this.keepAliveAudio.play().catch(() => {});
+    }
+
+    if (this.isAlarmPlaying) {
+      if (this.alarmAudio && (this.alarmAudio.paused || this.alarmAudioNeedsRetry)) {
+        this.alarmAudio.muted = false;
+        this.alarmAudio.loop = true;
+        this.alarmAudio.volume = Math.max(0.05, Math.min(1, this.lastAlarmVolume));
+        const p = this.alarmAudio.play();
+        if (p !== undefined) {
+          p.then(() => {
+            this.alarmAudioNeedsRetry = false;
+            this.stopDecodedBufferAlarm();
+          }).catch(() => {
+            this.alarmAudioNeedsRetry = true;
+          });
+        }
+      }
+
+      if (!this.fallbackLoopSource && this.fallbackOscInterval === null) {
+        this.startFallbackBeep(this.lastAlarmVolume);
+      }
+
+      if (this.lastAlarmVibrate && this.vibrationInterval === null) {
+        this.startVibrationLoop([800, 300, 800, 300, 800, 300, 800]);
+      }
     }
   }
 
@@ -185,6 +310,110 @@ class SoundEngine {
       return found.url;
     }
     return BUILT_IN_RINGTONES[0].url;
+  }
+
+  private getOrCreateSynthAlarmBuffer(ctx: AudioContext): AudioBuffer | null {
+    if (this.synthAlarmBuffer && this.synthAlarmBuffer.sampleRate === ctx.sampleRate) {
+      return this.synthAlarmBuffer;
+    }
+    try {
+      const sampleRate = ctx.sampleRate;
+      const duration = 0.65;
+      const totalSamples = Math.floor(sampleRate * duration);
+      const buffer = ctx.createBuffer(1, totalSamples, sampleRate);
+      const data = buffer.getChannelData(0);
+
+      for (let i = 0; i < totalSamples; i++) {
+        const t = i / sampleRate;
+        let sample = 0;
+        if (t >= 0 && t < 0.13) {
+          const env = Math.max(0, 1 - t / 0.13);
+          const sq = Math.sin(2 * Math.PI * 880 * t) >= 0 ? 1 : -1;
+          sample = sq * 0.45 * env;
+        } else if (t >= 0.16 && t < 0.29) {
+          const localT = t - 0.16;
+          const env = Math.max(0, 1 - localT / 0.13);
+          const sq = Math.sin(2 * Math.PI * 1320 * t) >= 0 ? 1 : -1;
+          sample = sq * 0.45 * env;
+        }
+        data[i] = sample;
+      }
+
+      this.synthAlarmBuffer = buffer;
+      return buffer;
+    } catch {
+      return null;
+    }
+  }
+
+  private scheduleWebAudioAlarm(url: string, volume: number, targetEndTime: number) {
+    this.stopScheduledWebAudioAlarm();
+    const ctx = this.ensureAudioContext();
+    if (!ctx || ctx.state === 'closed') return;
+
+    const buffer = this.decodedBuffers.get(url) || this.getOrCreateSynthAlarmBuffer(ctx);
+    if (!buffer) return;
+
+    try {
+      const delaySec = Math.max(0.02, (targetEndTime - Date.now()) / 1000);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.loop = true;
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(Math.max(0.05, Math.min(1, volume)), ctx.currentTime);
+
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      source.start(ctx.currentTime + delaySec);
+
+      this.scheduledAlarmSource = source;
+      this.scheduledAlarmGain = gain;
+    } catch {
+      // Ignore Web Audio scheduling errors
+    }
+  }
+
+  private stopScheduledWebAudioAlarm() {
+    if (this.scheduledAlarmSource) {
+      try {
+        this.scheduledAlarmSource.stop();
+        this.scheduledAlarmSource.disconnect();
+      } catch {}
+      this.scheduledAlarmSource = null;
+    }
+    if (this.scheduledAlarmGain) {
+      try {
+        this.scheduledAlarmGain.disconnect();
+      } catch {}
+      this.scheduledAlarmGain = null;
+    }
+  }
+
+  private async decodeAudioBufferInBackground(url: string) {
+    if (!url || this.decodedBuffers.has(url) || typeof fetch === 'undefined') return;
+    const ctx = this.ensureAudioContext();
+    if (!ctx) return;
+    try {
+      const response = await fetch(url);
+      if (!response.ok) return;
+      const arrayBuf = await response.arrayBuffer();
+      const audioBuf = await ctx.decodeAudioData(arrayBuf);
+      this.decodedBuffers.set(url, audioBuf);
+
+      // Upgrade pending hardware-scheduled Web Audio alarm to the real ringtone buffer
+      if (
+        this.isArmed &&
+        !this.isAlarmPlaying &&
+        this.lastAlarmUrl === url &&
+        this.targetEndTime &&
+        this.targetEndTime - Date.now() > 300
+      ) {
+        this.scheduleWebAudioAlarm(url, this.lastAlarmVolume, this.targetEndTime);
+      }
+    } catch {
+      // Ignore CORS/network decode errors; HTMLAudioElement + Web Audio synth remain active
+    }
   }
 
   /**
@@ -209,42 +438,49 @@ class SoundEngine {
         this.alarmAudio.load();
         this.preloadedUrl = url;
       }
+
+      this.decodeAudioBufferInBackground(url);
     } catch (err) {
       console.warn('Alarm audio preload warning:', err);
     }
   }
 
   /**
-   * Arms the supplementary background audio keep-alive and preloads alarm tone.
-   * `ontimeupdate` delegates strictly to `onExpired` so expiration goes through
-   * the single authoritative session guard (preventing duplicate alarm playback).
+   * Arms the supplementary background audio keep-alive, hardware-scheduled Web Audio alarm,
+   * and preloads alarm tone. `ontimeupdate` delegates strictly to `onExpired` so expiration
+   * goes through the single authoritative session guard (preventing duplicate alarm playback).
    */
   public armTimer(
     ringtoneId: string,
     customDataUrl?: string,
-    _volume = 0.8,
+    volume = 0.8,
     targetEndTime?: number,
     onExpired?: () => void
   ) {
     this.isArmed = true;
     this.isAlarmPlaying = false;
+    this.alarmAudioNeedsRetry = false;
+    this.lastMediaSessionLabel = '';
     this.targetEndTime = targetEndTime || null;
     this.onExpiredAction = onExpired || null;
+    this.lastAlarmVolume = Math.max(0.05, Math.min(1, volume));
+    this.lastAlarmUrl = this.getAudioUrl(ringtoneId, customDataUrl);
+
+    this.preloadRingtone(ringtoneId, customDataUrl);
     this.unlockAudio();
 
-    // 1. Pre-load the chosen alarm ringtone before starting
-    this.preloadRingtone(ringtoneId, customDataUrl);
-
-    // 2. Start continuous silent carrier audio on loop (supplementary keep-alive)
+    // 1. Start continuous sub-audible 15Hz carrier audio on loop (keeps mobile media session alive)
     try {
       if (typeof Audio !== 'undefined') {
         if (!this.keepAliveAudio) {
           this.keepAliveAudio = new Audio(this.silentWavUrl);
+        } else if (this.keepAliveAudio.src !== this.silentWavUrl) {
+          this.keepAliveAudio.src = this.silentWavUrl;
         }
         this.keepAliveAudio.setAttribute('playsinline', '');
         this.keepAliveAudio.setAttribute('webkit-playsinline', '');
         this.keepAliveAudio.loop = true;
-        this.keepAliveAudio.volume = 0.01;
+        this.keepAliveAudio.volume = 0.15;
 
         this.keepAliveAudio.ontimeupdate = () => {
           if (!this.isArmed || !this.targetEndTime || this.isAlarmPlaying) return;
@@ -264,7 +500,7 @@ class SoundEngine {
       console.warn('Keep-alive init warning:', err);
     }
 
-    // 3. Start silent Web Audio keep-alive buffer (zero audible signal)
+    // 2. Start sub-audible 15Hz Web Audio keep-alive buffer (keeps native audio thread active)
     try {
       if (this.audioContext && !this.keepAliveSource) {
         const silentBuffer = this.audioContext.createBuffer(
@@ -272,12 +508,16 @@ class SoundEngine {
           this.audioContext.sampleRate,
           this.audioContext.sampleRate
         );
+        const channelData = silentBuffer.getChannelData(0);
+        for (let i = 0; i < channelData.length; i++) {
+          channelData[i] = Math.sin((2 * Math.PI * 15 * i) / this.audioContext.sampleRate) * 0.0005;
+        }
         const source = this.audioContext.createBufferSource();
         source.buffer = silentBuffer;
         source.loop = true;
 
         const gain = this.audioContext.createGain();
-        gain.gain.setValueAtTime(0, this.audioContext.currentTime);
+        gain.gain.setValueAtTime(0.25, this.audioContext.currentTime);
 
         source.connect(gain);
         gain.connect(this.audioContext.destination);
@@ -290,12 +530,21 @@ class SoundEngine {
       console.warn('Web Audio buffer keep-alive note:', e);
     }
 
+    // 3. Pre-schedule alarm on native Web Audio timeline so speaker rings even if JS throttles on screen-off
+    if (targetEndTime) {
+      this.scheduleWebAudioAlarm(this.lastAlarmUrl, this.lastAlarmVolume, targetEndTime);
+    }
+
     this.updateMediaSessionRunning('Pemasa sedang berjalan...');
   }
 
   public disarmKeepAlive() {
     this.isArmed = false;
     this.onExpiredAction = null;
+    this.lastMediaSessionLabel = '';
+    if (!this.isAlarmPlaying) {
+      this.stopScheduledWebAudioAlarm();
+    }
     if (this.keepAliveAudio) {
       this.keepAliveAudio.ontimeupdate = null;
       try {
@@ -318,10 +567,12 @@ class SoundEngine {
   }
 
   /**
-   * Updates Media Session metadata so lockscreen displays countdown
+   * Updates Media Session metadata so lockscreen displays countdown without spamming OS metadata updates
    */
   public updateMediaSessionRunning(timeLeftFormatted: string) {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (this.lastMediaSessionLabel === timeLeftFormatted) return;
+    this.lastMediaSessionLabel = timeLeftFormatted;
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
         title: `One Tap Timer - ${timeLeftFormatted}`,
@@ -350,8 +601,54 @@ class SoundEngine {
     } catch {}
   }
 
+  private tryPlayDecodedBuffer(url: string, volume: number): boolean {
+    const buffer = this.decodedBuffers.get(url);
+    if (!buffer || !this.audioContext || this.audioContext.state === 'closed') {
+      return false;
+    }
+    if ((this.audioContext.state as string) !== 'running') {
+      this.audioContext.resume().catch(() => {});
+    }
+    try {
+      this.stopDecodedBufferAlarm();
+      const source = this.audioContext.createBufferSource();
+      source.buffer = buffer;
+      source.loop = true;
+
+      const gain = this.audioContext.createGain();
+      gain.gain.setValueAtTime(Math.max(0.05, Math.min(1, volume)), this.audioContext.currentTime);
+
+      source.connect(gain);
+      gain.connect(this.audioContext.destination);
+      source.start();
+
+      this.decodedAlarmSource = source;
+      this.decodedAlarmGain = gain;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private stopDecodedBufferAlarm() {
+    if (this.decodedAlarmSource) {
+      try {
+        this.decodedAlarmSource.stop();
+        this.decodedAlarmSource.disconnect();
+      } catch {}
+      this.decodedAlarmSource = null;
+    }
+    if (this.decodedAlarmGain) {
+      try {
+        this.decodedAlarmGain.disconnect();
+      } catch {}
+      this.decodedAlarmGain = null;
+    }
+  }
+
   /**
    * Plays selected alarm sound on loop and triggers oscillator fallback + optional vibration.
+   * Preserves the active mobile audio session during handoff from keep-alive to alarm.
    * Guarded by `isAlarmPlaying` to guarantee no duplicate audio or vibration loops.
    */
   public playAlarm(
@@ -364,11 +661,22 @@ class SoundEngine {
       return;
     }
     this.isAlarmPlaying = true;
-    this.disarmKeepAlive();
+    this.isArmed = false;
+    this.onExpiredAction = null;
+    this.lastMediaSessionLabel = '';
+    if (this.keepAliveAudio) {
+      this.keepAliveAudio.ontimeupdate = null;
+    }
+    this.stopScheduledWebAudioAlarm();
     this.stopFallbackBeep();
+    this.stopDecodedBufferAlarm();
 
     const safeVolume = Math.max(0.05, Math.min(1, volume));
     const url = this.getAudioUrl(ringtoneId, customDataUrl);
+    this.lastAlarmVolume = safeVolume;
+    this.lastAlarmVibrate = options.vibrate !== false;
+    this.lastAlarmUrl = url;
+    this.alarmAudioNeedsRetry = false;
 
     // Update Lock Screen controls to alarming state
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
@@ -395,10 +703,11 @@ class SoundEngine {
       } catch {}
     }
 
-    // 1. Play synthesized emergency buzzer immediately for zero-delay alert
+    // 1. Play synthesized emergency buzzer via hardware-looped AudioBuffer (survives screen-off timer throttling)
     this.startFallbackBeep(safeVolume);
 
-    // 2. Play primary ringtone audio file
+    // 2. Play primary ringtone audio file BEFORE tearing down keep-alive session
+    let startedAudioPromise = false;
     try {
       if (typeof Audio !== 'undefined') {
         if (!this.alarmAudio) {
@@ -406,6 +715,7 @@ class SoundEngine {
         }
         this.alarmAudio.setAttribute('playsinline', '');
         this.alarmAudio.setAttribute('webkit-playsinline', '');
+        this.alarmAudio.muted = false;
         if (this.preloadedUrl !== url) {
           this.alarmAudio.src = url;
           this.preloadedUrl = url;
@@ -418,13 +728,41 @@ class SoundEngine {
 
         const p = this.alarmAudio.play();
         if (p !== undefined) {
-          p.catch((err) => {
-            console.warn('Alarm audio file play note (fallback beep active):', err);
+          startedAudioPromise = true;
+          p.then(() => {
+            if (!this.isAlarmPlaying) return;
+            this.alarmAudioNeedsRetry = false;
+            this.disarmKeepAlive();
+          }).catch((err) => {
+            if (!this.isAlarmPlaying) return;
+            console.warn('Alarm audio file play note (activating fallbacks):', err);
+            this.alarmAudioNeedsRetry = true;
+            // Fallback 2a: Reuse active keepAliveAudio element if it is already playing
+            if (this.keepAliveAudio && !this.keepAliveAudio.paused) {
+              try {
+                this.keepAliveAudio.src = url;
+                this.keepAliveAudio.loop = true;
+                this.keepAliveAudio.volume = safeVolume;
+                this.keepAliveAudio.play().catch(() => {
+                  this.disarmKeepAlive();
+                });
+              } catch {
+                this.disarmKeepAlive();
+              }
+            } else {
+              this.disarmKeepAlive();
+            }
+            // Fallback 2b: Play decoded AudioBuffer via Web Audio if available
+            this.tryPlayDecodedBuffer(url, safeVolume);
           });
         }
       }
     } catch (err) {
       console.warn('Alarm audio play error:', err);
+    }
+
+    if (!startedAudioPromise) {
+      this.disarmKeepAlive();
     }
 
     // 3. Start looping vibration pattern only when enabled
@@ -436,44 +774,94 @@ class SoundEngine {
   }
 
   /**
-   * Web Audio urgent synthesized alert beeper (880Hz / 1320Hz alarm)
+   * Web Audio urgent synthesized alert beeper (880Hz / 1320Hz alarm).
+   * Prefers a hardware-looped AudioBufferSourceNode so beeps keep repeating even
+   * when screen-off throttles JS `setInterval`.
    */
   public startFallbackBeep(volume = 0.8) {
     this.stopFallbackBeep();
     try {
-      this.unlockAudio();
-      if (!this.audioContext) return;
+      const ctx = this.ensureAudioContext();
+      if (!ctx) return;
 
-      const playTone = () => {
-        if (!this.audioContext || this.audioContext.state === 'closed') return;
-        if (this.audioContext.state === 'suspended') {
-          this.audioContext.resume().catch(() => {});
+      const startLoopNode = () => {
+        if (!this.audioContext || this.audioContext.state !== 'running') return;
+        if (this.fallbackLoopSource) return;
+
+        const synthBuf = this.getOrCreateSynthAlarmBuffer(this.audioContext);
+        if (synthBuf) {
+          try {
+            const source = this.audioContext.createBufferSource();
+            source.buffer = synthBuf;
+            source.loop = true;
+
+            const gain = this.audioContext.createGain();
+            gain.gain.setValueAtTime(Math.max(0.05, Math.min(1, volume)), this.audioContext.currentTime);
+
+            source.connect(gain);
+            gain.connect(this.audioContext.destination);
+            source.start();
+
+            this.fallbackLoopSource = source;
+            this.fallbackLoopGain = gain;
+            return;
+          } catch {}
         }
-        const now = this.audioContext.currentTime;
 
-        [0, 0.16].forEach((offset, idx) => {
-          if (!this.audioContext) return;
-          const osc = this.audioContext.createOscillator();
-          const gain = this.audioContext.createGain();
-          osc.type = 'square';
-          osc.frequency.setValueAtTime(idx === 0 ? 880 : 1320, now + offset);
-          gain.gain.setValueAtTime(Math.min(1, volume * 0.7), now + offset);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.13);
-          osc.connect(gain);
-          gain.connect(this.audioContext.destination);
-          osc.start(now + offset);
-          osc.stop(now + offset + 0.13);
-        });
+        // Legacy oscillator interval fallback if buffer creation fails
+        const triggerOscillators = () => {
+          if (!this.audioContext || this.audioContext.state !== 'running') return;
+          const now = this.audioContext.currentTime;
+          [0, 0.16].forEach((offset, idx) => {
+            if (!this.audioContext) return;
+            const osc = this.audioContext.createOscillator();
+            const gain = this.audioContext.createGain();
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(idx === 0 ? 880 : 1320, now + offset);
+            gain.gain.setValueAtTime(Math.min(1, volume * 0.7), now + offset);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.13);
+            osc.connect(gain);
+            gain.connect(this.audioContext.destination);
+            osc.start(now + offset);
+            osc.stop(now + offset + 0.13);
+          });
+        };
+
+        triggerOscillators();
+        this.fallbackOscInterval = window.setInterval(triggerOscillators, 650);
       };
 
-      playTone();
-      this.fallbackOscInterval = window.setInterval(playTone, 650);
+      if (this.isAudioContextRunning()) {
+        startLoopNode();
+      } else {
+        ctx
+          .resume()
+          .then(() => {
+            if (this.isAlarmPlaying) {
+              startLoopNode();
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       console.warn('Fallback beep note:', err);
     }
   }
 
   public stopFallbackBeep() {
+    if (this.fallbackLoopSource) {
+      try {
+        this.fallbackLoopSource.stop();
+        this.fallbackLoopSource.disconnect();
+      } catch {}
+      this.fallbackLoopSource = null;
+    }
+    if (this.fallbackLoopGain) {
+      try {
+        this.fallbackLoopGain.disconnect();
+      } catch {}
+      this.fallbackLoopGain = null;
+    }
     if (this.fallbackOscInterval !== null) {
       clearInterval(this.fallbackOscInterval);
       this.fallbackOscInterval = null;
@@ -485,16 +873,20 @@ class SoundEngine {
    */
   public previewSound(ringtoneId: string, customDataUrl?: string, volume = 0.8) {
     this.stop();
+    this.unlockAudio();
 
     const url = this.getAudioUrl(ringtoneId, customDataUrl);
     if (!url || typeof Audio === 'undefined') return;
 
     try {
       const audio = new Audio(url);
+      audio.setAttribute('playsinline', '');
+      audio.setAttribute('webkit-playsinline', '');
       audio.loop = false;
       audio.volume = Math.max(0.05, Math.min(1, volume));
       this.alarmAudio = audio;
       this.preloadedUrl = url;
+      this.alarmAudioBlessed = true;
 
       const playPromise = audio.play();
       if (playPromise !== undefined) {
@@ -550,15 +942,20 @@ class SoundEngine {
   public stop() {
     this.isArmed = false;
     this.isAlarmPlaying = false;
+    this.alarmAudioNeedsRetry = false;
+    this.lastMediaSessionLabel = '';
     this.targetEndTime = null;
+    this.stopScheduledWebAudioAlarm();
     this.disarmKeepAlive();
     this.stopFallbackBeep();
+    this.stopDecodedBufferAlarm();
     this.stopVibration();
 
     if (this.alarmAudio) {
       try {
         this.alarmAudio.pause();
         this.alarmAudio.currentTime = 0;
+        this.alarmAudio.muted = false;
       } catch {}
     }
 

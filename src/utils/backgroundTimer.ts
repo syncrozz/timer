@@ -163,6 +163,15 @@ export function scheduleServiceWorkerAlarm(
 }
 
 /**
+ * Disarms any pending Service Worker scheduled timeout without closing active notifications.
+ */
+export function disarmServiceWorkerAlarm() {
+  postMessageToServiceWorker({
+    type: 'DISARM_ALARM',
+  });
+}
+
+/**
  * Cancels any pending Service Worker notification fallback and clears stale notifications.
  */
 export function cancelServiceWorkerAlarm() {

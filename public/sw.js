@@ -1,4 +1,4 @@
-const CACHE_NAME = 'one-tap-timer-v3';
+const CACHE_NAME = 'one-tap-timer-v4';
 const CORE_SHELL_ASSETS = [
   '/',
   '/manifest.json',
@@ -122,8 +122,33 @@ self.addEventListener('message', (event) => {
     const title = event.data.title || 'One Tap Timer';
     const body = event.data.body || '⏰ Masa telah tamat! Jam penggera sedang berbunyi.';
 
-    // Best-effort supplementary fallback only: mobile OSes may terminate idle
-    // Service Workers after ~30s, so setTimeout does NOT guarantee exact delivery.
+    const notifOptions = {
+      body,
+      icon: 'https://raw.githubusercontent.com/syncrozz/syncrozz-assets/main/logo/OneTapTimer/android-chrome-192x192.png',
+      badge: 'https://raw.githubusercontent.com/syncrozz/syncrozz-assets/main/logo/OneTapTimer/favicon-96x96.png',
+      tag: ALARM_NOTIFICATION_TAG,
+      requireInteraction: true,
+      silent: false,
+      vibrate: [600, 300, 600, 300, 600, 300, 600],
+      renotify: true,
+    };
+
+    // Use OS-level TimestampTrigger if supported (fires even when SW is terminated)
+    if (typeof self.TimestampTrigger === 'function') {
+      try {
+        event.waitUntil(
+          self.registration.showNotification(title, {
+            ...notifOptions,
+            showTrigger: new self.TimestampTrigger(targetTime),
+          })
+        );
+        return;
+      } catch {
+        // Fall back to setTimeout below if TimestampTrigger fails
+      }
+    }
+
+    // Best-effort supplementary fallback when OS allows SW timer
     scheduledAlarmTimeout = setTimeout(async () => {
       if (activeSessionId !== sessionId) return;
       scheduledAlarmTimeout = null;
@@ -132,19 +157,13 @@ self.addEventListener('message', (event) => {
       if (!canShowNotification()) return;
 
       try {
-        await self.registration.showNotification(title, {
-          body,
-          icon: 'https://raw.githubusercontent.com/syncrozz/syncrozz-assets/main/logo/OneTapTimer/android-chrome-192x192.png',
-          badge: 'https://raw.githubusercontent.com/syncrozz/syncrozz-assets/main/logo/OneTapTimer/favicon-96x96.png',
-          tag: ALARM_NOTIFICATION_TAG,
-          requireInteraction: true,
-          vibrate: [600, 300, 600, 300, 600, 300, 600],
-          renotify: true,
-        });
+        await self.registration.showNotification(title, notifOptions);
       } catch {
         // Ignore notification errors if permission was revoked
       }
     }, delay);
+  } else if (event.data.type === 'DISARM_ALARM') {
+    clearScheduledAlarm();
   } else if (event.data.type === 'CANCEL_ALARM') {
     clearScheduledAlarm();
     event.waitUntil(clearTimerNotifications());
