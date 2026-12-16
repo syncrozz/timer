@@ -72,40 +72,41 @@ export const BUILT_IN_RINGTONES: RingtoneOption[] = [
  * browsers (Android Chrome / iOS Safari) from optimizing away digital-zero silence
  * and suspending the tab audio session when the screen dims.
  */
+function writeWavHeader(view: DataView, dataSize: number, sampleRate: number, numChannels = 1, bitsPerSample = 16) {
+  const bytesPerSample = bitsPerSample / 8;
+  const writeString = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * numChannels * bytesPerSample, true);
+  view.setUint16(32, numChannels * bytesPerSample, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeString(36, 'data');
+  view.setUint32(40, dataSize, true);
+}
+
+/**
+ * Generates a 16-bit 44.1kHz sub-audible 15Hz WAV PCM carrier blob.
+ */
 function createSilentWavBlobUrl(): string {
   try {
     const sampleRate = 44100;
     const duration = 5;
-    const numChannels = 1;
-    const bitsPerSample = 16;
-    const bytesPerSample = bitsPerSample / 8;
-    const totalSamples = sampleRate * duration * numChannels;
-    const dataSize = totalSamples * bytesPerSample;
+    const totalSamples = sampleRate * duration;
+    const dataSize = totalSamples * 2;
     const buffer = new ArrayBuffer(44 + dataSize);
     const view = new DataView(buffer);
+    writeWavHeader(view, dataSize, sampleRate);
 
-    const writeString = (offset: number, str: string) => {
-      for (let i = 0; i < str.length; i++) {
-        view.setUint8(offset + i, str.charCodeAt(i));
-      }
-    };
-
-    writeString(0, 'RIFF');
-    view.setUint32(4, 36 + dataSize, true);
-    writeString(8, 'WAVE');
-    writeString(12, 'fmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true); // PCM
-    view.setUint16(22, numChannels, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * numChannels * bytesPerSample, true);
-    view.setUint16(32, numChannels * bytesPerSample, true);
-    view.setUint16(34, bitsPerSample, true);
-    writeString(36, 'data');
-    view.setUint32(40, dataSize, true);
-
-    // Sub-audible 15Hz sine wave at amplitude 24 (~ -63dB): below human hearing & tiny phone speaker cutoff,
-    // while strictly non-zero in the OS 16-bit mixer so mobile browsers keep the background audio session alive.
     for (let i = 0; i < totalSamples; i++) {
       const sample = Math.round(Math.sin((2 * Math.PI * 15 * i) / sampleRate) * 24);
       view.setInt16(44 + i * 2, sample, true);
@@ -119,16 +120,194 @@ function createSilentWavBlobUrl(): string {
   }
 }
 
+const TRACK_SAMPLE_RATE = 16000;
+let cachedCarrier10s: Uint8Array<ArrayBuffer> | null = null;
+let cachedCarrier1s: Uint8Array<ArrayBuffer> | null = null;
+let cachedSynthAlarm2s: Uint8Array<ArrayBuffer> | null = null;
+
+function createCarrierPcmChunk(seconds: number): Uint8Array<ArrayBuffer> {
+  const totalSamples = TRACK_SAMPLE_RATE * seconds;
+  const buf = new ArrayBuffer(totalSamples * 2);
+  const view = new DataView(buf);
+  // 18Hz sub-bass at amplitude 32 (-60dB): inaudible to humans/phone speakers,
+  // strictly non-zero in OS 16-bit mixer, zero-crossing at every 1s boundary.
+  for (let i = 0; i < totalSamples; i++) {
+    const sample = Math.round(Math.sin((2 * Math.PI * 18 * i) / TRACK_SAMPLE_RATE) * 32);
+    view.setInt16(i * 2, sample, true);
+  }
+  return new Uint8Array(buf);
+}
+
+function getCarrier10sChunk(): Uint8Array<ArrayBuffer> {
+  if (!cachedCarrier10s) cachedCarrier10s = createCarrierPcmChunk(10);
+  return cachedCarrier10s;
+}
+
+function getCarrier1sChunk(): Uint8Array<ArrayBuffer> {
+  if (!cachedCarrier1s) cachedCarrier1s = createCarrierPcmChunk(1);
+  return cachedCarrier1s;
+}
+
+function getSynthAlarm2sChunk(): Uint8Array<ArrayBuffer> {
+  if (cachedSynthAlarm2s) return cachedSynthAlarm2s;
+  const seconds = 2;
+  const totalSamples = TRACK_SAMPLE_RATE * seconds;
+  const buf = new ArrayBuffer(totalSamples * 2);
+  const view = new DataView(buf);
+  const pulses = [
+    [0.0, 0.11],
+    [0.16, 0.27],
+    [0.32, 0.43],
+    [0.48, 0.59],
+    [1.0, 1.11],
+    [1.16, 1.27],
+    [1.32, 1.43],
+    [1.48, 1.59],
+  ];
+
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / TRACK_SAMPLE_RATE;
+    let val = 0;
+    for (let p = 0; p < pulses.length; p++) {
+      const start = pulses[p][0];
+      const end = pulses[p][1];
+      if (t >= start && t < end) {
+        const dt = t - start;
+        const dur = end - start;
+        const fade = Math.min(1, dt / 0.005, (dur - dt) / 0.005);
+        const tone =
+          0.6 * Math.sin(2 * Math.PI * 1760 * t) +
+          0.35 * Math.sin(2 * Math.PI * 880 * t) +
+          0.25 * Math.sin(2 * Math.PI * 2640 * t);
+        val = Math.max(-1, Math.min(1, tone)) * 27000 * fade;
+        break;
+      }
+    }
+    view.setInt16(i * 2, Math.round(val), true);
+  }
+  cachedSynthAlarm2s = new Uint8Array(buf);
+  return cachedSynthAlarm2s;
+}
+
+function createDecodedAlarmPcmChunk(decodedBuffer: AudioBuffer): { chunk: Uint8Array<ArrayBuffer>; seconds: number } {
+  const maxSeconds = Math.min(10, Math.max(1, decodedBuffer.duration));
+  const totalSamples = Math.max(TRACK_SAMPLE_RATE, Math.floor(maxSeconds * TRACK_SAMPLE_RATE));
+  const buf = new ArrayBuffer(totalSamples * 2);
+  const view = new DataView(buf);
+  const srcRate = decodedBuffer.sampleRate;
+  const numChannels = Math.max(1, decodedBuffer.numberOfChannels);
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < numChannels; c++) {
+    channels.push(decodedBuffer.getChannelData(c));
+  }
+
+  let peak = 0;
+  const mono = new Float32Array(totalSamples);
+  for (let i = 0; i < totalSamples; i++) {
+    const srcIdx = Math.min(decodedBuffer.length - 1, Math.floor((i * srcRate) / TRACK_SAMPLE_RATE));
+    let sum = 0;
+    for (let c = 0; c < numChannels; c++) {
+      sum += channels[c][srcIdx] || 0;
+    }
+    const avg = sum / numChannels;
+    mono[i] = avg;
+    const abs = Math.abs(avg);
+    if (abs > peak) peak = abs;
+  }
+
+  const norm = peak > 0.01 ? Math.min(3.5, 0.9 / peak) : 1;
+  for (let i = 0; i < totalSamples; i++) {
+    const clamped = Math.max(-1, Math.min(1, mono[i] * norm));
+    view.setInt16(i * 2, Math.round(clamped * 30000), true);
+  }
+
+  return { chunk: new Uint8Array(buf), seconds: totalSamples / TRACK_SAMPLE_RATE };
+}
+
+interface CountdownAlarmTrack {
+  url: string;
+  pureAlarmUrl: string;
+  carrierSeconds: number;
+  totalSeconds: number;
+}
+
+/**
+ * Builds a single continuous WAV Blob containing [carrierSeconds of sub-audible 18Hz]
+ * followed immediately by [180s of loud alarm] using virtual Blob slice references (~350KB RAM).
+ * Because the alarm is baked into the already-playing <audio> stream, mobile OSes play
+ * the alarm automatically at expiry even if JS/Workers/AudioContext are frozen while locked.
+ */
+function buildCountdownAlarmTrack(
+  carrierSeconds: number,
+  decodedBuffer?: AudioBuffer
+): CountdownAlarmTrack | null {
+  if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return null;
+  }
+  try {
+    const safeCarrierSecs = Math.max(1, Math.floor(carrierSeconds));
+    const tens = Math.floor(safeCarrierSecs / 10);
+    const ones = safeCarrierSecs % 10;
+
+    const alarmInfo = decodedBuffer
+      ? createDecodedAlarmPcmChunk(decodedBuffer)
+      : { chunk: getSynthAlarm2sChunk(), seconds: 2 };
+
+    const targetAlarmSecs = 180;
+    const alarmRepeats = Math.max(1, Math.ceil(targetAlarmSecs / alarmInfo.seconds));
+    const actualAlarmSecs = alarmRepeats * alarmInfo.seconds;
+
+    const c10 = getCarrier10sChunk();
+    const c1 = getCarrier1sChunk();
+
+    const carrierBytes = safeCarrierSecs * TRACK_SAMPLE_RATE * 2;
+    const alarmBytes = alarmRepeats * alarmInfo.chunk.byteLength;
+    const totalDataSize = carrierBytes + alarmBytes;
+
+    const headerBuf = new ArrayBuffer(44);
+    writeWavHeader(new DataView(headerBuf), totalDataSize, TRACK_SAMPLE_RATE);
+
+    const parts: BlobPart[] = [new Uint8Array(headerBuf)];
+    for (let i = 0; i < tens; i++) parts.push(c10);
+    for (let i = 0; i < ones; i++) parts.push(c1);
+    for (let i = 0; i < alarmRepeats; i++) parts.push(alarmInfo.chunk);
+
+    const trackBlob = new Blob(parts, { type: 'audio/wav' });
+    const url = URL.createObjectURL(trackBlob);
+
+    const pureHeaderBuf = new ArrayBuffer(44);
+    writeWavHeader(new DataView(pureHeaderBuf), alarmInfo.chunk.byteLength, TRACK_SAMPLE_RATE);
+    const pureBlob = new Blob([new Uint8Array(pureHeaderBuf), alarmInfo.chunk], { type: 'audio/wav' });
+    const pureAlarmUrl = URL.createObjectURL(pureBlob);
+
+    return {
+      url,
+      pureAlarmUrl,
+      carrierSeconds: safeCarrierSecs,
+      totalSeconds: safeCarrierSecs + actualAlarmSecs,
+    };
+  } catch (err) {
+    console.warn('Countdown track build fallback:', err);
+    return null;
+  }
+}
+
 export interface PlayAlarmOptions {
   vibrate?: boolean;
 }
 
 class SoundEngine {
   private silentWavUrl: string = '';
+  private activeTrackUrl: string | null = null;
+  private activePureAlarmUrl: string | null = null;
+  private activeTrackCarrierSeconds = 0;
+  private activeTrackTotalSeconds = 0;
+  private activeTrackArmedAt = 0;
   private keepAliveAudio: HTMLAudioElement | null = null;
   private alarmAudio: HTMLAudioElement | null = null;
   private preloadedUrl: string | null = null;
   private alarmAudioBlessed = false;
+  private alarmAudioBlessingInFlight = false;
   private alarmAudioNeedsRetry = false;
   private audioContext: AudioContext | null = null;
   private audioContextUnlocked = false;
@@ -209,8 +388,13 @@ class SoundEngine {
       }
     }
 
-    // Bless alarmAudio HTMLAudioElement synchronously during user gesture
-    if (typeof Audio !== 'undefined' && !this.alarmAudioBlessed && !this.isAlarmPlaying) {
+    // Bless alarmAudio HTMLAudioElement synchronously using instant local silentWavUrl (zero network delay)
+    if (
+      typeof Audio !== 'undefined' &&
+      !this.alarmAudioBlessed &&
+      !this.alarmAudioBlessingInFlight &&
+      !this.isAlarmPlaying
+    ) {
       try {
         if (!this.alarmAudio) {
           this.alarmAudio = new Audio();
@@ -220,36 +404,47 @@ class SoundEngine {
         this.alarmAudio.preload = 'auto';
         this.alarmAudio.loop = true;
 
-        const usedTempSilent = !this.alarmAudio.src && Boolean(this.silentWavUrl);
-        if (usedTempSilent) {
+        const prevPreloaded = this.preloadedUrl;
+        if (this.silentWavUrl) {
           this.alarmAudio.src = this.silentWavUrl;
         }
 
         if (this.alarmAudio.src) {
+          this.alarmAudioBlessingInFlight = true;
           this.alarmAudio.muted = true;
           const p = this.alarmAudio.play();
           if (p !== undefined) {
             p.then(() => {
               this.alarmAudioBlessed = true;
+              this.alarmAudioBlessingInFlight = false;
               if (!this.isAlarmPlaying && this.alarmAudio) {
                 try {
                   this.alarmAudio.pause();
                   this.alarmAudio.currentTime = 0;
                 } catch {}
                 this.alarmAudio.muted = false;
-                if (usedTempSilent) {
-                  this.alarmAudio.removeAttribute('src');
-                  this.preloadedUrl = null;
+                if (prevPreloaded) {
+                  this.alarmAudio.src = prevPreloaded;
+                  this.alarmAudio.load();
                 }
               }
             }).catch(() => {
+              this.alarmAudioBlessingInFlight = false;
               if (!this.isAlarmPlaying && this.alarmAudio) {
                 this.alarmAudio.muted = false;
+                if (prevPreloaded) {
+                  this.alarmAudio.src = prevPreloaded;
+                }
               }
             });
+          } else {
+            this.alarmAudioBlessed = true;
+            this.alarmAudioBlessingInFlight = false;
           }
         }
-      } catch {}
+      } catch {
+        this.alarmAudioBlessingInFlight = false;
+      }
     }
   }
 
@@ -269,6 +464,15 @@ class SoundEngine {
     }
 
     if (this.isArmed && this.keepAliveAudio && this.keepAliveAudio.paused) {
+      if (this.activeTrackArmedAt > 0 && this.activeTrackCarrierSeconds > 0) {
+        try {
+          const elapsedSecs = Math.max(0, (Date.now() - this.activeTrackArmedAt) / 1000);
+          this.keepAliveAudio.currentTime = Math.min(
+            Math.max(0, this.activeTrackCarrierSeconds - 0.1),
+            elapsedSecs
+          );
+        } catch {}
+      }
       this.keepAliveAudio.play().catch(() => {});
     }
 
@@ -282,6 +486,9 @@ class SoundEngine {
           p.then(() => {
             this.alarmAudioNeedsRetry = false;
             this.stopDecodedBufferAlarm();
+            if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+              this.disarmKeepAlive();
+            }
           }).catch(() => {
             this.alarmAudioNeedsRetry = true;
           });
@@ -445,10 +652,30 @@ class SoundEngine {
     }
   }
 
+  private revokeTrackUrls() {
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      if (this.activeTrackUrl) {
+        try {
+          URL.revokeObjectURL(this.activeTrackUrl);
+        } catch {}
+      }
+      if (this.activePureAlarmUrl) {
+        try {
+          URL.revokeObjectURL(this.activePureAlarmUrl);
+        } catch {}
+      }
+    }
+    this.activeTrackUrl = null;
+    this.activePureAlarmUrl = null;
+    this.activeTrackCarrierSeconds = 0;
+    this.activeTrackTotalSeconds = 0;
+    this.activeTrackArmedAt = 0;
+  }
+
   /**
-   * Arms the supplementary background audio keep-alive, hardware-scheduled Web Audio alarm,
-   * and preloads alarm tone. `ontimeupdate` delegates strictly to `onExpired` so expiration
-   * goes through the single authoritative session guard (preventing duplicate alarm playback).
+   * Arms the single-timeline [carrier + alarm] audio track, hardware-scheduled Web Audio alarm,
+   * and preloads alarm tone. Because the alarm audio is baked into the continuously playing
+   * WAV Blob at offset `carrierSeconds`, mobile OSes play it natively even while screen is asleep.
    */
   public armTimer(
     ringtoneId: string,
@@ -468,26 +695,61 @@ class SoundEngine {
 
     this.preloadRingtone(ringtoneId, customDataUrl);
     this.unlockAudio();
+    this.revokeTrackUrls();
 
-    // 1. Start continuous sub-audible 15Hz carrier audio on loop (keeps mobile media session alive)
+    const remainingSecs = targetEndTime ? Math.max(1, Math.round((targetEndTime - Date.now()) / 1000)) : 0;
+    const track =
+      remainingSecs >= 1
+        ? buildCountdownAlarmTrack(remainingSecs, this.decodedBuffers.get(this.lastAlarmUrl))
+        : null;
+
+    if (track) {
+      this.activeTrackUrl = track.url;
+      this.activePureAlarmUrl = track.pureAlarmUrl;
+      this.activeTrackCarrierSeconds = track.carrierSeconds;
+      this.activeTrackTotalSeconds = track.totalSeconds;
+      this.activeTrackArmedAt = Date.now();
+    }
+
+    // 1. Play single continuous [carrier + alarm] WAV Blob on keepAliveAudio
     try {
       if (typeof Audio !== 'undefined') {
+        const chosenSrc = track ? track.url : this.silentWavUrl;
         if (!this.keepAliveAudio) {
-          this.keepAliveAudio = new Audio(this.silentWavUrl);
-        } else if (this.keepAliveAudio.src !== this.silentWavUrl) {
-          this.keepAliveAudio.src = this.silentWavUrl;
+          this.keepAliveAudio = new Audio(chosenSrc);
+        } else {
+          this.keepAliveAudio.src = chosenSrc;
         }
         this.keepAliveAudio.setAttribute('playsinline', '');
         this.keepAliveAudio.setAttribute('webkit-playsinline', '');
-        this.keepAliveAudio.loop = true;
-        this.keepAliveAudio.volume = 0.15;
+        this.keepAliveAudio.preload = 'auto';
+        this.keepAliveAudio.muted = false;
+        this.keepAliveAudio.loop = !track;
+        this.keepAliveAudio.volume = track ? this.lastAlarmVolume : 0.15;
+        try {
+          this.keepAliveAudio.currentTime = 0;
+        } catch {}
 
         this.keepAliveAudio.ontimeupdate = () => {
           if (!this.isArmed || !this.targetEndTime || this.isAlarmPlaying) return;
-          if (Date.now() >= this.targetEndTime) {
+          const reachedWallClock = Date.now() >= this.targetEndTime;
+          const reachedTrackAlarm =
+            this.activeTrackCarrierSeconds > 0 &&
+            this.keepAliveAudio !== null &&
+            this.keepAliveAudio.currentTime >= this.activeTrackCarrierSeconds;
+          if (reachedWallClock || reachedTrackAlarm) {
             const cb = this.onExpiredAction;
             this.onExpiredAction = null;
             if (cb) cb();
+          }
+        };
+
+        this.keepAliveAudio.onended = () => {
+          if (this.isAlarmPlaying && this.activePureAlarmUrl && this.keepAliveAudio) {
+            this.keepAliveAudio.src = this.activePureAlarmUrl;
+            this.keepAliveAudio.loop = true;
+            this.keepAliveAudio.volume = this.lastAlarmVolume;
+            this.keepAliveAudio.play().catch(() => {});
           }
         };
 
@@ -530,7 +792,7 @@ class SoundEngine {
       console.warn('Web Audio buffer keep-alive note:', e);
     }
 
-    // 3. Pre-schedule alarm on native Web Audio timeline so speaker rings even if JS throttles on screen-off
+    // 3. Pre-schedule alarm on native Web Audio timeline as secondary hardware layer
     if (targetEndTime) {
       this.scheduleWebAudioAlarm(this.lastAlarmUrl, this.lastAlarmVolume, targetEndTime);
     }
@@ -547,10 +809,12 @@ class SoundEngine {
     }
     if (this.keepAliveAudio) {
       this.keepAliveAudio.ontimeupdate = null;
+      this.keepAliveAudio.onended = null;
       try {
         this.keepAliveAudio.pause();
       } catch {}
     }
+    this.revokeTrackUrls();
     if (this.keepAliveSource) {
       try {
         this.keepAliveSource.stop();
@@ -592,6 +856,19 @@ class SoundEngine {
         ],
       });
       navigator.mediaSession.playbackState = 'playing';
+      if (
+        typeof navigator.mediaSession.setPositionState === 'function' &&
+        this.activeTrackTotalSeconds > 0 &&
+        this.keepAliveAudio
+      ) {
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: this.activeTrackTotalSeconds,
+            playbackRate: 1,
+            position: Math.min(this.activeTrackTotalSeconds, Math.max(0, this.keepAliveAudio.currentTime || 0)),
+          });
+        } catch {}
+      }
       navigator.mediaSession.setActionHandler('stop', () => {
         if (this.onStopAction) this.onStopAction();
       });
@@ -703,10 +980,15 @@ class SoundEngine {
       } catch {}
     }
 
-    // 1. Play synthesized emergency buzzer via hardware-looped AudioBuffer (survives screen-off timer throttling)
-    this.startFallbackBeep(safeVolume);
+    const hasEmbeddedAlarmTrack =
+      Boolean(this.activeTrackUrl && this.keepAliveAudio && !this.keepAliveAudio.paused);
 
-    // 2. Play primary ringtone audio file BEFORE tearing down keep-alive session
+    // 1. Play synthesized emergency buzzer via hardware-looped AudioBuffer (skip if embedded track already handles lockscreen audio)
+    if (!hasEmbeddedAlarmTrack || typeof document === 'undefined' || document.visibilityState === 'visible') {
+      this.startFallbackBeep(safeVolume);
+    }
+
+    // 2. Play primary ringtone audio file; keep embedded alarm track alive if hidden or if play() fails
     let startedAudioPromise = false;
     try {
       if (typeof Audio !== 'undefined') {
@@ -732,27 +1014,25 @@ class SoundEngine {
           p.then(() => {
             if (!this.isAlarmPlaying) return;
             this.alarmAudioNeedsRetry = false;
-            this.disarmKeepAlive();
+            const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+            if (isVisible || !hasEmbeddedAlarmTrack) {
+              this.disarmKeepAlive();
+            }
           }).catch((err) => {
             if (!this.isAlarmPlaying) return;
-            console.warn('Alarm audio file play note (activating fallbacks):', err);
+            console.warn('Alarm audio file play note (embedded/WebAudio fallback active):', err);
             this.alarmAudioNeedsRetry = true;
-            // Fallback 2a: Reuse active keepAliveAudio element if it is already playing
-            if (this.keepAliveAudio && !this.keepAliveAudio.paused) {
+            // Keep active embedded track playing! Only swap src if we were using the short silentWavUrl.
+            if (!hasEmbeddedAlarmTrack && this.keepAliveAudio && !this.keepAliveAudio.paused) {
               try {
                 this.keepAliveAudio.src = url;
                 this.keepAliveAudio.loop = true;
                 this.keepAliveAudio.volume = safeVolume;
-                this.keepAliveAudio.play().catch(() => {
-                  this.disarmKeepAlive();
-                });
-              } catch {
-                this.disarmKeepAlive();
-              }
-            } else {
+                this.keepAliveAudio.play().catch(() => {});
+              } catch {}
+            } else if (!hasEmbeddedAlarmTrack) {
               this.disarmKeepAlive();
             }
-            // Fallback 2b: Play decoded AudioBuffer via Web Audio if available
             this.tryPlayDecodedBuffer(url, safeVolume);
           });
         }
@@ -761,7 +1041,7 @@ class SoundEngine {
       console.warn('Alarm audio play error:', err);
     }
 
-    if (!startedAudioPromise) {
+    if (!startedAudioPromise && !hasEmbeddedAlarmTrack) {
       this.disarmKeepAlive();
     }
 

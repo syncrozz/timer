@@ -81,6 +81,8 @@ class ScreenWakeManager {
         video.setAttribute('title', 'One Tap Timer Wake Lock');
         video.setAttribute('playsinline', '');
         video.setAttribute('webkit-playsinline', '');
+        video.setAttribute('aria-hidden', 'true');
+        video.tabIndex = -1;
         video.muted = true;
         video.loop = true;
 
@@ -102,6 +104,9 @@ class ScreenWakeManager {
         video.style.bottom = '0';
         video.style.right = '0';
         this.fallbackVideo = video;
+      }
+      if (document.body && !this.fallbackVideo.isConnected) {
+        document.body.appendChild(this.fallbackVideo);
       }
       await this.fallbackVideo.play();
       return true;
